@@ -1,11 +1,16 @@
 """Unit tests for sky/server/requests/process.py."""
 from concurrent.futures import Future
 import concurrent.futures.process
+import multiprocessing
+import os
+import signal
+import threading
 import time
 import unittest.mock
 
 import pytest
 
+from sky.server.requests import process
 from sky.server.requests.process import BurstableExecutor
 from sky.server.requests.process import DisposableExecutor
 from sky.server.requests.process import PoolExecutor
@@ -204,4 +209,45 @@ def test_burstable_executor_pool_recovery():
             assert executor._executor is not original_executor
 
     finally:
+        executor.shutdown()
+
+
+def _ignore_sigterm():
+    signal.signal(signal.SIGTERM, lambda *_: None)
+
+
+def test_broken_pool_recovers_when_idle_workers_ignore_sigterm(monkeypatch):
+    """A broken pool must not block later submits forever."""
+    monkeypatch.setattr(process,
+                        '_BROKEN_POOL_STOP_GRACE_SECONDS',
+                        1,
+                        raising=False)
+    executor = BurstableExecutor(
+        garanteed_workers=2,
+        initializer=_ignore_sigterm,
+        mp_context=multiprocessing.get_context('spawn'))
+    pool = executor._executor
+    futures = [executor.submit_until_success(dummy_task, 1) for _ in range(2)]
+    assert wait_for_futures(futures)
+    old_workers = list(pool._processes.values())
+    assert len(old_workers) == 2
+
+    os.kill(old_workers[0].pid, signal.SIGKILL)
+    time.sleep(0.5)
+    results = []
+
+    def submit():
+        fut = executor.submit_until_success(dummy_task, 0)
+        results.append(fut.result(timeout=20))
+
+    thread = threading.Thread(target=submit, daemon=True)
+    thread.start()
+    thread.join(timeout=25)
+    try:
+        assert results == [True]
+        assert not old_workers[1].is_alive()
+    finally:
+        for worker in old_workers:
+            worker.kill()
+        thread.join(timeout=10)
         executor.shutdown()
