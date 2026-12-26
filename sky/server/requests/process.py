@@ -5,12 +5,18 @@ import multiprocessing
 import threading
 import time
 from typing import Callable, Dict, Optional, Tuple
+import weakref
 
 from sky import exceptions
 from sky.utils import atomic
 from sky.utils import subprocess_utils
 
 logger = logging.getLogger(__name__)
+
+# Idle workers ignore SIGTERM, while the stdlib joins every worker of a broken
+# pool without a timeout and holds the lock submit() needs. Kill the leftovers
+# after this grace period. Backport of the idea in skypilot-org/skypilot#11674.
+_BROKEN_POOL_STOP_GRACE_SECONDS = 12
 
 
 class PoolExecutor(concurrent.futures.ProcessPoolExecutor):
@@ -36,6 +42,33 @@ class PoolExecutor(concurrent.futures.ProcessPoolExecutor):
         # 3. Thread 1 schedules the task to other pool even if the pool is
         #    currently idle.
         self.running: atomic.AtomicInt = atomic.AtomicInt(0)
+
+    def _spawn_process(self) -> None:
+        before = set(self._processes)
+        super()._spawn_process()  # type: ignore[misc]
+        for pid in set(self._processes) - before:
+            self._kill_after_grace_when_broken(self._processes[pid])
+
+    def _kill_after_grace_when_broken(self, proc) -> None:
+        pool_ref = weakref.ref(self)
+        sigterm = proc.terminate
+
+        def kill() -> None:
+            try:
+                proc.kill()
+            except (ValueError, OSError):
+                pass  # Closed, or already gone.
+
+        def terminate() -> None:
+            sigterm()
+            pool = pool_ref()
+            # The pool may be garbage collected while the stdlib stops it.
+            if pool is None or pool._broken:  # type: ignore[attr-defined]
+                timer = threading.Timer(_BROKEN_POOL_STOP_GRACE_SECONDS, kill)
+                timer.daemon = True
+                timer.start()
+
+        proc.terminate = terminate
 
     def submit(self, fn, /, *args, **kwargs) -> concurrent.futures.Future:
         """Submit a task for execution.
